@@ -8,8 +8,12 @@
 #include "mealkit/core/Composition.h"
 #include "mealkit/core/Hash.h"
 #include "mealkit/data/Tables.h"
+#include "mealkit/platform/Paths.h"
 
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <type_traits>
 
@@ -23,6 +27,7 @@ static int g_failed = 0;
     } while (0)
 
 using namespace quest;
+using mealkit::f32;
 namespace sys = mealkit::systems;
 using QuestTable = mealkit::sim::Table<QuestRow>;
 
@@ -201,35 +206,38 @@ static void saving() {
     CHECK(mealkit::reflect::hashOf(fresh) == mealkit::reflect::hashOf(empty));
 }
 
-// The system as a game runs it: settings from game.compose text, flow rows, two objects with their own logs
+// The system as a game runs it: quests from files, picked by name; one log per object, or one for everyone under kind Match
 static void composed() {
-    const char* text = R"(@format compose 1
-kind Pawn
-  use quest
-    quest[0].objective[0].count 2
-    quest[1].objective[0].count 1
-    quest[1].after 1
-    quest[1].timeLimit 1
-    quest[2].objective[0].count 1
-    quest[2].autoStart false
-    quest[3].after 9
-    quest[3].objective[0].count 1
-order
-  quest
-  flow
-)";
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "mealkit_quest_tests";
+    fs::remove_all(dir);
+    fs::create_directories(dir / "assets/quest");
+    const auto write = [&](const char* name, const char* text) { std::ofstream(dir / "assets/quest" / name, std::ios::binary) << text; };
+    write("camp.quest", "@format quest 1\n\nquest gather\n  title Gather wood\n  autoStart true\n  objective[0].count 2\n  objective[1].count 1\n  objective[1].optional true\n\n"
+                        "quest beacon\n  after gather\n  autoStart true\n  timeLimit 1\n  objective[0].count 1\n");
+    write("town.quest", "@format quest 1\nquest errand\n  objective[0].count 1\n");
+    const std::string before = mealkit::projectRoot();
+    mealkit::setProjectRoot(dir.string());
+
+    const char* text = "@format compose 1\nkind Match\n  use quest\nkind Pawn\n  use quest\norder\n  quest\n  flow\n";
     sys::Composition composition;
     std::vector<std::string> errors;
     CHECK(sys::parseComposition(text, "game.compose", composition, errors));
     sys::Runner runner;
     sys::ComponentStore parts;
     CHECK(runner.setup(composition, {"Pawn"}, parts, errors));
+    const Files* files = runner.fileData<Files>("quest");
+    CHECK(files && files->book.count == 3 && files->table[0].title == "Gather wood" && files->name(1) == "beacon" && files->name(0, 1) == "gather.2");
+
     mealkit::sim::Table<sys::FlowRow> flow;
-    flow.ids = {"next"};
-    flow.rows.emplace_back();
-    flow.rows[0].when = "quest.completed2";
-    flow.rows[0].run = "quest.start";
-    flow.rows[0].amount = 3;
+    const auto row = [&](const char* when, const char* from, const char* run, const char* with) {
+        flow.ids.push_back("r" + std::to_string(flow.ids.size()));
+        flow.rows.emplace_back();
+        sys::FlowRow& r = flow.rows.back();
+        r.when = when, r.from = from, r.run = run, r.with = with;
+    };
+    row("quest.failed", "beacon", "quest.start", "errand");
+    row("quest.objectiveDone", "gather.1", "quest.count", "gather.2");
     CHECK(runner.setFlow(flow, errors));
     for (const std::string& e : errors) std::printf("%s\n", e.c_str());
 
@@ -237,30 +245,36 @@ order
         u32 slot, generation;
     };
     const u32 rate = mealkit::reflect::tickRate();
+    const auto act = [&](u32 slot, const char* action, f32 amount, u32 tick, const char* with) {
+        return runner.act(parts, "Pawn", Id{slot, 1}, "quest", action, amount, tick, with);
+    };
     runner.place(parts, "Pawn", 0, 1);
     runner.place(parts, "Pawn", 1, 1);
-    const Log* one = parts.find<Log>("Pawn", 0, "quest");
-    const Log* two = parts.find<Log>("Pawn", 1, "quest");
-    CHECK(one && two && active(*one, 0) && status(*one, 1) == Status::Locked && status(*one, 2) == Status::Available);
-    CHECK(status(*one, 3) == Status::Locked);
+    const Quests* all = questsOf(parts);
+    const Quests* one = questsOf(parts, "Pawn", 0);
+    const Quests* two = questsOf(parts, "Pawn", 1);
+    CHECK(all && one && two && active(all->log, 0) && active(one->log, 0) && status(one->log, 1) == Status::Locked && status(one->log, 2) == Status::Available);
     runner.clearEvents();
-    CHECK(runner.act(parts, "Pawn", Id{0, 1}, "quest", "count1", 1, 2) && runner.act(parts, "Pawn", Id{0, 1}, "quest", "count1", 1, 2));
-    CHECK(status(*one, 0) == Status::Completed && active(*one, 1) && active(*two, 0));
-    CHECK(!runner.act(parts, "Pawn", Id{0, 1}, "quest", "count1", 0, 2) && !runner.act(parts, "Pawn", Id{0, 1}, "quest", "count1", 5, 2));
-    CHECK(!runner.act(parts, "Pawn", Id{0, 1}, "quest", "count2", 2, 2));
-    CHECK(runner.act(parts, "Pawn", Id{0, 1}, "quest", "count1", 2, 3));
-    runner.step(parts, 3); // the flow row starts quest 3 on the same object
-    CHECK(active(*one, 2) && status(*two, 2) == Status::Available);
+    CHECK(act(0, "count", 1, 2, "gather") && !act(0, "count", 1, 2, "gather.3") && !act(0, "count", 0, 2, "gather") && !act(0, "count", 1, 2, "errand"));
+    CHECK(!act(0, "start", 1, 2, "gather.1") && !act(0, "count", 1, 2, "none") && !act(0, "count", 1, 2, nullptr));
+    CHECK(act(0, "count", 5, 2, "gather.1") && status(one->log, 0) == Status::Completed && active(one->log, 1) && active(two->log, 0) && active(all->log, 0));
+    CHECK(runner.events().size() == 3 && std::strcmp(runner.events()[0].event.name, "gather.1") == 0 && std::strcmp(runner.events()[2].event.name, "beacon") == 0);
+    runner.clearEvents();
+    runner.step(parts, 2 + rate); // the time runs out, and the row about the beacon starts the errand on the same object
+    CHECK(status(one->log, 1) == Status::Failed && active(one->log, 2) && status(two->log, 2) == Status::Available);
+    CHECK(act(0, "abandon", 1, 3 + rate, "errand") && status(one->log, 2) == Status::Available);
+    CHECK(act(1, "fail", 1, 3 + rate, "gather") && status(two->log, 0) == Status::Failed);
+    CHECK(runner.actMatch(parts, "quest", "count", 2, 3 + rate, "gather") && status(all->log, 0) == Status::Completed);
 
-    // The other one lets the second quest's time run out
-    runner.act(parts, "Pawn", Id{1, 1}, "quest", "count1", 1, 4);
-    runner.act(parts, "Pawn", Id{1, 1}, "quest", "count1", 1, 4);
-    runner.clearEvents();
-    runner.step(parts, 4 + rate - 1);
-    CHECK(active(*two, 1) && runner.events().empty());
-    runner.step(parts, 4 + rate);
-    CHECK(status(*two, 1) == Status::Failed && runner.events().size() == 2);
-    CHECK(std::strcmp(runner.events()[1].system->events[runner.events()[1].event.event], "failed2") == 0);
+    // What is wrong is named by file and line, and leaves no quests rather than half of them
+    write("town.quest", "@format quest 1\nquest errand\n  objective[0].count 1\n  after nowhere\nquest gather\n  objective[0].count 1\nquest a.b\n  objective[0].count 1\n");
+    sys::Runner broken;
+    sys::ComponentStore none;
+    errors.clear();
+    CHECK(!broken.setup(composition, {"Pawn"}, none, errors) && errors.size() == 3);
+
+    mealkit::setProjectRoot(before);
+    fs::remove_all(dir);
 }
 
 static void tracker(const std::string& moduleFolder) {
